@@ -165,6 +165,12 @@ const view = (state) =>
 
 Hyperapp supports hydration of views out of the box. This means that if the mount node you specify is already populated with DOM elements, Hyperapp will recycle and use these existing elements instead of throwing them away and creating them again. You can use this for doing SSR or pre-rendering of your applications, which will give you SEO and performance benefits.
 
+During the first render over recycled markup, Hyperapp reconciles the existing tree instead of rebuilding it: attributes that already match the view are not rewritten, and the live `value`, `checked`, and `selected` state of form controls is preserved, including text the user typed before the script took over. When a control changes tag, such as an `input` becoming a `textarea`, its current value, checked state, selection range, and focus are carried to the replacement node.
+
+Keyed list items are matched to the recycled markup through a `data-key`, `key`, or `data-id` attribute whose value equals the vnode `key`. When the server-rendered order differs from the client state order, the existing item nodes are moved and reused instead of the list being rebuilt. A runnable list example and the rest of the hydration contract live in `tests/dom/hydration.test.js`.
+
+Calling `app()` again on a node that already owns a running app transfers the mount to the new instance: the previous instance cancels its pending animation frame, runs every active subscription cleanup, and removes its event listeners, so the old instance can neither paint stale frames back over the new page nor answer events twice. Calling the dispatch returned by `app()` with no arguments runs the same teardown.
+
 ---
 
 ## Virtual DOM

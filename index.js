@@ -8,6 +8,16 @@ var id = (a) => a
 var map = EMPTY_ARR.map
 var isArray = Array.isArray
 
+var scheduleFrame = (callback) =>
+  typeof requestAnimationFrame === "function"
+    ? requestAnimationFrame(callback)
+    : setTimeout(callback, 0)
+
+var cancelFrame = (frame) =>
+  typeof cancelAnimationFrame === "function"
+    ? cancelAnimationFrame(frame)
+    : clearTimeout(frame)
+
 var createClass = (obj) => {
   var out = ""
 
@@ -64,6 +74,77 @@ var patchSubs = (oldSubs, newSubs = EMPTY_ARR, dispatch) => {
 
 var getKey = (vdom) => (vdom == null ? vdom : vdom.key)
 
+var instances = new WeakMap()
+
+var isControl = (node) =>
+  node != null &&
+  (node.nodeName === "INPUT" ||
+    node.nodeName === "TEXTAREA" ||
+    node.nodeName === "SELECT")
+
+var captureControl = (node) =>
+  isControl(node)
+    ? {
+        value: node.value,
+        checked: node.checked,
+        focused:
+          node.ownerDocument != null &&
+          node.ownerDocument.activeElement === node,
+        selectionStart: node.selectionStart,
+        selectionEnd: node.selectionEnd,
+      }
+    : null
+
+var restoreControl = (node, state) => {
+  if (state == null || node == null) return
+  if ("value" in node && state.value != null) node.value = state.value
+  if ("checked" in node) node.checked = state.checked
+  if (state.focused) {
+    node.focus()
+    if (state.selectionStart != null && typeof node.setSelectionRange === "function") {
+      try {
+        node.setSelectionRange(state.selectionStart, state.selectionEnd)
+      } catch (_) {}
+    }
+  }
+}
+
+var recycleProps = (node) => {
+  var props = {}
+  var attributes = node.attributes || EMPTY_ARR
+  for (var i = 0; i < attributes.length; i++) {
+    var attribute = attributes[i]
+    var name = attribute.name != null ? attribute.name : attribute[0]
+    if (!name) continue
+    if (name === "key" || name.slice(0, 2) === "on") continue
+    props[name] = attribute.value != null ? attribute.value : attribute[1]
+  }
+  return props
+}
+
+var recycleKey = (node) =>
+  (typeof node.getAttribute === "function" &&
+    (node.getAttribute("data-key") ||
+      node.getAttribute("key") ||
+      node.getAttribute("data-id"))) ||
+  undefined
+
+var recycleChildren = (node) => {
+  var children = []
+  for (var i = 0; i < node.childNodes.length; i++) {
+    var child = node.childNodes[i]
+    if (
+      child.nodeType === TEXT_NODE &&
+      typeof child.nodeValue === "string" &&
+      !child.nodeValue.trim()
+    ) {
+      continue
+    }
+    children.push(recycleNode(child))
+  }
+  return children
+}
+
 var patchProperty = (node, key, oldValue, newValue, listener, isSvg) => {
   if (key === "style") {
     for (var k in { ...oldValue, ...newValue }) {
@@ -81,6 +162,7 @@ var patchProperty = (node, key, oldValue, newValue, listener, isSvg) => {
       node.removeEventListener(key, listener)
     } else if (!oldValue) {
       node.addEventListener(key, listener)
+      if (listener && listener.track) listener.track.push([node, key])
     }
   } else if (!isSvg && key !== "list" && key !== "form" && key in node) {
     node[key] = newValue == null ? "" : newValue
@@ -126,6 +208,10 @@ var patch = (parent, node, oldVNode, newVNode, listener, isSvg) => {
   ) {
     if (oldVNode.tag !== newVNode.tag) node.nodeValue = newVNode.tag
   } else if (oldVNode == null || oldVNode.tag !== newVNode.tag) {
+    var replaceControl =
+      oldVNode != null && oldVNode.tag !== newVNode.tag
+        ? captureControl(node)
+        : null
     node = parent.insertBefore(
       createNode((newVNode = maybeVNode(newVNode)), listener, isSvg),
       node
@@ -133,6 +219,7 @@ var patch = (parent, node, oldVNode, newVNode, listener, isSvg) => {
     if (oldVNode != null) {
       parent.removeChild(oldVNode.node)
     }
+    restoreControl(node, replaceControl)
   } else {
     var tmpVKid
     var oldVKid
@@ -153,7 +240,15 @@ var patch = (parent, node, oldVNode, newVNode, listener, isSvg) => {
 
     isSvg = isSvg || newVNode.tag === "svg"
 
+    var hydrating = oldVNode.type === SSR_NODE
+
     for (var i in { ...oldProps, ...newProps }) {
+      if (
+        hydrating &&
+        (i === "value" || i === "selected" || i === "checked")
+      ) {
+        continue
+      }
       if (
         (i === "value" || i === "selected" || i === "checked"
           ? node[i]
@@ -244,7 +339,12 @@ var patch = (parent, node, oldVNode, newVNode, listener, isSvg) => {
           continue
         }
 
-        if (newKey == null || oldVNode.type === SSR_NODE) {
+        if (
+          newKey == null ||
+          (oldVNode.type === SSR_NODE &&
+            oldKey == null &&
+            keyed[newKey] == null)
+        ) {
           if (oldKey == null) {
             patch(
               node,
@@ -328,16 +428,20 @@ var maybeVNode = (newVNode, oldVNode) =>
       : newVNode
     : text("")
 
-var recycleNode = (node) =>
-  node.nodeType === TEXT_NODE
-    ? text(node.nodeValue, node)
-    : createVNode(
-        node.nodeName.toLowerCase(),
-        EMPTY_OBJ,
-        map.call(node.childNodes, recycleNode),
-        SSR_NODE,
-        node
-      )
+var recycleNode = (node) => {
+  if (node.nodeType === TEXT_NODE) {
+    return text(node.nodeValue, node)
+  }
+  var vdom = createVNode(
+    node.nodeName.toLowerCase(),
+    recycleProps(node),
+    recycleChildren(node),
+    SSR_NODE,
+    node
+  )
+  vdom.key = recycleKey(node)
+  return vdom
+}
 
 var createVNode = (tag, { key, ...props }, children, type, node) => ({
   tag,
@@ -367,36 +471,88 @@ export var app = ({
   dispatch = id,
   init = EMPTY_OBJ,
 }) => {
+  if (node) {
+    var previousInstance = instances.get(node)
+    if (!previousInstance && node.__hyperappTeardown) {
+      previousInstance = node.__hyperappTeardown
+    }
+    if (previousInstance) previousInstance()
+  }
+
   var vdom = node && recycleNode(node)
   var subs = []
   var state
   var busy
+  var frameId = 0
+  var disposed = false
 
-  var update = (newState) => {
-    if (state !== newState) {
-      if ((state = newState) == null) dispatch = subscriptions = render = id
-      if (subscriptions) subs = patchSubs(subs, subscriptions(state), dispatch)
-      if (view && !busy) requestAnimationFrame(render, (busy = true))
+  var listener = function (event) {
+    dispatch(this.events[event.type], event)
+  }
+  listener.track = []
+
+  var teardown = () => {
+    if (disposed) return
+    disposed = true
+
+    if (frameId) cancelFrame(frameId)
+    frameId = 0
+    busy = false
+
+    for (var i = 0; i < listener.track.length; i++) {
+      var tracked = listener.track[i]
+      tracked[0].removeEventListener(tracked[1], listener)
+    }
+    listener.track.length = 0
+
+    subs = patchSubs(subs, EMPTY_ARR, dispatch)
+
+    if (node && instances.get(node) === teardown) {
+      instances.delete(node)
+    }
+    if (node && node.__hyperappTeardown === teardown) {
+      delete node.__hyperappTeardown
     }
   }
 
-  var render = () =>
-    (node = patch(
+  if (node) {
+    instances.set(node, teardown)
+    node.__hyperappTeardown = teardown
+  }
+
+  var update = (newState) => {
+    if (disposed) return
+    if (state !== newState) {
+      if ((state = newState) == null) {
+        teardown()
+        return
+      }
+      if (subscriptions) subs = patchSubs(subs, subscriptions(state), dispatch)
+      if (view && !busy) {
+        busy = true
+        frameId = scheduleFrame(render)
+      }
+    }
+  }
+
+  var render = () => {
+    frameId = 0
+    if (disposed) return
+    node = patch(
       node.parentNode,
       node,
       vdom,
       (vdom = view(state)),
       listener,
       (busy = false)
-    ))
-
-  var listener = function (event) {
-    dispatch(this.events[event.type], event)
+    )
   }
 
   return (
     (dispatch = dispatch((action, props) =>
-      typeof action === "function"
+      action == null
+        ? teardown()
+        : typeof action === "function"
         ? dispatch(action(state, props))
         : isArray(action)
         ? typeof action[0] === "function"
