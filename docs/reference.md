@@ -15,6 +15,7 @@
 - [Effects](architecture/effects.md) are triggered by actions to interact with external processes.
 - [Subscriptions](architecture/subscriptions.md) dispatch actions in response to external events.
 - [Dispatch](architecture/dispatch.md) controls action dispatching.
+- [Internal Modules](architecture/modules.md) describes the source layers and their dependencies.
 
 &nbsp;&nbsp;&nbsp;&nbsp;[Flowchart](architecture/flowchart.md) showing the general flow of a hyperapp app.
 
